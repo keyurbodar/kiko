@@ -10,7 +10,7 @@ import {
 } from "../edge/io-ticket.js";
 import { extractNotifiableMentions, listSubscriptionsForSource } from "../channels/ChannelMessaging.js";
 import { Conversations } from "../channels/Conversations.js";
-import { Threads } from "../channels/Threads.js";
+import { isThreadId, Threads } from "../channels/Threads.js";
 import { Memory } from "../memory/Memory.js";
 import type { Env } from "../env.js";
 import { allowedSpec, chatModelSpec, resolveModel } from "../runtime/model-spec.js";
@@ -33,8 +33,12 @@ import type {
   PendingDoToolCall, TurnSliceToolResult, WarmTurnContextRequest, WarmTurnContextResult,
 } from "./edge-lease-tools.js";
 import { setMetaValue } from "./session-meta.js";
+import { beginEdgeTurn } from "./midrun/edgeTurn.js";
+import { settleCommittedEdgeTurn, withoutMidRun, type MidRunInboxRequest, type MidRunInboxResult, type ReleaseTurnLeaseRequest } from "./edge-lease-midrun.js";
+import { sendSession } from "./handlers/chat-session.js";
 
 export * from "./edge-lease-tools.js";
+export * from "./edge-lease-midrun.js";
 
 export const DEFAULT_TURN_LEASE_TTL_MS = 90_000;
 export const DEFAULT_TURN_MAX_SUBREQUESTS = 32;
@@ -233,6 +237,8 @@ export interface CommitLivingDeltaDeps {
 /** Optional edge-lease RPC methods that TockDO can expose by delegating to this module. */
 export interface EdgeLeaseDoStub {
   readonly prepareTurnLease?: (request: TurnLeaseRequest) => Promise<TurnLeaseResponse>;
+  readonly takeMidRunInbox?: (request: MidRunInboxRequest) => Promise<MidRunInboxResult>;
+  readonly releaseTurnLease?: (request: ReleaseTurnLeaseRequest) => Promise<void>;
   readonly commitTurnSlice?: (commit: TurnSliceCommit) => Promise<TurnSliceCommitResult>;
   readonly commitLivingDelta?: (delta: LivingDeltaCommit) => Promise<LivingDeltaCommitResult>;
   readonly warmTurnContext?: (request: WarmTurnContextRequest) => Promise<WarmTurnContextResult>;
@@ -538,7 +544,11 @@ const leaseCache = new Map<string, TurnLeaseResponse>();
 /** Builds and records a turn lease on TockDO from the live model, vault and settings without starting the lifecycle. */
 export const prepareTockTurnLease = Effect.fn("EdgeLease.prepareTockTurnLease")(function* (request: TurnLeaseRequest, env: Env, edgeTools?: EdgeToolSchemaInput) {
   const instance = yield* DoInstance; const models = yield* Models; const settings = yield* Settings; const memory = yield* Memory; yield* models.ready();
-  const owner = request.owner.trim() || instance.owner(); const sessionId = request.sessionId === "root" ? ROOT_SESSION : request.sessionId;
+  const owner = request.owner.trim() || instance.owner();
+  // The browser leases a turn by its chat id; resolve it to the chat's pi session exactly as chat.send does, or the
+  // slice would commit to a fresh conversation the chat never shows.
+  const threadOfRequest = isThreadId(request.sessionId) ? request.sessionId : undefined;
+  const sessionId = request.sessionId === "root" ? ROOT_SESSION : threadOfRequest !== undefined ? yield* sendSession(threadOfRequest) : request.sessionId;
   const cfg = yield* settings.get(); const spec = allowedSpec(env, request.model) ?? chatModelSpec(env, cfg.model);
   const model = resolveModel(models.registry, spec, env);
   const auth = model ? yield* Effect.promise(() => models.registry.getAuth(model)).pipe(Effect.orElseSucceed(() => undefined)) : undefined;
@@ -564,12 +574,18 @@ export const prepareTockTurnLease = Effect.fn("EdgeLease.prepareTockTurnLease")(
   const systemPromptDigest = yield* Effect.promise(async () => { try { return systemPrompt.trim() ? (await putTemplate(instance.ctx.storage.sql, systemPrompt, templateNow)).digest : undefined; } catch { return undefined; } });
   const wireTools = typeof edgeTools === "function" ? edgeTools(api) : edgeTools?.toolSchemas(api) ?? [];
   const payload = buildEdgeProviderPayload({ api, modelId, maxTokens: model?.maxTokens ?? 4096, text: request.text, systemPrompt, history: edgeHistoryMessages(historyEntries, 20), tools: wireTools });
-  return yield* prepareTurnLease({ ...request, owner, sessionId }, {
+  const lease = yield* prepareTurnLease({ ...request, owner, sessionId, ...(request.threadId === undefined && threadOfRequest !== undefined ? { threadId: threadOfRequest } : {}) }, {
     masterKey: env.VAULT_MASTER_KEY ?? "", vault: yield* Vault,
     resolveExistingLease: (opId) => Effect.sync(() => leaseCache.get(`${owner}:${opId}`) ?? null),
     recordLease: (lease, opId) => Effect.sync(() => { if (opId) leaseCache.set(`${owner}:${opId}`, lease); }),
     buildProviderRequest: () => Effect.succeed({ providerRequest: { url, method: "POST", headers, body: JSON.stringify(payload), providerId, modelId }, ...(extraGrants.length > 0 ? { extraGrants } : {}), warmedContext: { modelId, providerId, ...(systemPromptDigest !== undefined ? { systemPromptDigest } : {}) }, edgeStatelessTools: EDGE_STATELESS_TOOLS, maxToolHops: 12 }),
   });
+  // From here until its slice commits, the session is busy with this turn: a send gets a side reply (midrun/edgeTurn).
+  // A replayed lease (same clientOpId) may belong to a turn that already committed: never revive its record.
+  if (lease.deduplicated !== true) {
+    beginEdgeTurn(instance.ctx.storage.sql, { leaseId: lease.leaseId, turnId: lease.turnId, session: sessionId, text: request.text, at: templateNow });
+  }
+  return lease;
 });
 
 /** Verifies the commit token and idempotently appends the streamed slice into the session's pi transcript. */
@@ -594,8 +610,9 @@ export const commitTockTurnSlice = Effect.fn("EdgeLease.commitTockTurnSlice")(fu
     owner,
     masterKey,
     persistEntries,
-    foldThreadMeta: (c) => (newlyPersisted ? foldEdgeThreadMeta(threads, c, now) : Effect.void),
+    foldThreadMeta: (c) => (newlyPersisted ? foldEdgeThreadMeta(threads, withoutMidRun(c), now) : Effect.void),
   });
+  if (res.ok && (!commit.pendingDoTools || commit.pendingDoTools.length === 0)) yield* settleCommittedEdgeTurn(commit);
   const isTerminalEdgeTurn =
     newlyPersisted &&
     !commit.aborted &&

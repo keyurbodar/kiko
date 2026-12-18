@@ -1,3 +1,4 @@
+import { isMidRunReplyMessageId } from "@kiko/protocol";
 import * as DateTime from "effect/DateTime";
 import {
   isAssistantReplyBlank,
@@ -948,6 +949,7 @@ function liveSubagentCardEntryIds(entries: ReadonlyArray<TimelineEntry>): Readon
 function timelineEntryFoldRunId(entry: TimelineEntry, runlessKey: RunId | null): RunId | null {
   if (entry.kind === "work" && entry.entry.itemType === "system_notice") return null;
   if (entry.kind === "message" && entry.message.role === "assistant") {
+    if (isMidRunReplyMessageId(entry.message.id)) return null;
     return entry.message.runId ?? runlessKey;
   }
   if (entry.kind === "work") {
@@ -969,6 +971,11 @@ function timelineEntryIsSteer(entry: TimelineEntry): boolean {
     (entry.message.inputIntent === "steer" ||
       entry.message.inputIntent === "promoted_queued_to_steer")
   );
+}
+
+/** A message sent beside the running work, or its side reply. */
+function timelineEntryIsSideExchange(entry: TimelineEntry): boolean {
+  return entry.kind === "message" && (entry.message.sideExchange === true || isMidRunReplyMessageId(entry.message.id));
 }
 
 export function timelineEntryStartsResponse(entry: TimelineEntry): boolean {
@@ -2096,6 +2103,10 @@ export function deriveMessagesTimelineRows(
       ...(activeCompactionRunId !== null ? { compacting: true as const } : {}),
     });
   };
+  // Once the user talks beside the running work, the work stays where it was and the working row follows the latest
+  // exchange to the bottom, as a chat does: the conversation reads top to bottom and "still working" closes it.
+  const workingRowTrails =
+    input.isWorking && timelineEntries.slice(activeTurnHeaderIndex).some(timelineEntryIsSideExchange);
   let hasActivityRow = false;
   const hasActiveCompaction =
     activeCompactionEntry !== undefined || (activeRunIsCompaction && !compactionRunFinished);
@@ -2127,7 +2138,7 @@ export function deriveMessagesTimelineRows(
       continue;
     }
 
-    if (input.isWorking && index === activeTurnHeaderIndex) {
+    if (input.isWorking && index === activeTurnHeaderIndex && !workingRowTrails) {
       appendWorkingRow();
     }
 
@@ -2579,7 +2590,7 @@ export function deriveMessagesTimelineRows(
     latestTimelineEntry.message.role === "assistant" &&
     latestTimelineEntry.message.streaming;
   const hasWorkingRow = nextRows.some((row) => row.kind === "working");
-  if (input.isWorking && !hasWorkingRow && activeTurnHeaderIndex === timelineEntries.length) {
+  if (input.isWorking && !hasWorkingRow && (workingRowTrails || activeTurnHeaderIndex === timelineEntries.length)) {
     appendWorkingRow();
   }
   if (

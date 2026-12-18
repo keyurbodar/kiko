@@ -1,4 +1,4 @@
-import { FOLDED_SEND_SEPARATOR, type AssistantMessage, type ChatEvent, type ChatWindow, type EntryRecord, type LiveState, type QueuedSend, type StepRecord } from "@kiko/protocol"
+import { FOLDED_SEND_SEPARATOR, isMidRunHandoffOperationId, midRunEntryData, type AssistantMessage, type ChatEvent, type ChatWindow, type EntryRecord, type LiveState, type QueuedSend, type StepRecord } from "@kiko/protocol"
 
 /** A send this client made that the transcript does not show yet, keyed by the operationId it minted. */
 export interface LocalSend {
@@ -7,6 +7,8 @@ export interface LocalSend {
   readonly at: number
   /** The server took it (it dedupes by operationId, so a resend after a reload is acked again, never doubled). */
   readonly acked: boolean
+  /** Sent while the chat was working: drawn as a message beside the running work, never as a new turn. */
+  readonly midRun?: boolean
 }
 
 /** The answer being generated, outside the log: the message, running tool output, and streamed answers whose entry has not landed. */
@@ -39,13 +41,24 @@ export interface ChatState {
   readonly error: string | null
   /** Where the loaded entries start (contract C4): older ones load through `chat.history` from `window.oldestCursor`. */
   readonly window: ChatWindow
+  /**
+   * Mid-run side replies being written, by the operationId of the send they answer. Fed by `streaming.midrun`; a key
+   * leaves once the `kiko.midrun` entry for that operationId is in `entries` (or the server sends null for it).
+   */
+  readonly sideReplies: Readonly<Record<string, string>>
+  /** The side replies in `sideReplies` that are whole (`streaming.midrunDone`): drawn finished, nothing held back. */
+  readonly sideRepliesDone: Readonly<Record<string, true>>
 }
 
 const noStreaming: Streaming = { rev: 0, message: null, outputs: {}, unsaved: [] }
 
 const noWindow: ChatWindow = { hasOlder: false, oldestCursor: null }
 
-export const initialChatState: ChatState = { streamId: null, seq: 0, phase: "loading", stale: false, entries: [], live: null, streaming: noStreaming, steps: {}, queued: [], placed: {}, sends: [], error: null, window: noWindow }
+const noSideReplies: Readonly<Record<string, string>> = {}
+
+const noSideRepliesDone: Readonly<Record<string, true>> = {}
+
+export const initialChatState: ChatState = { streamId: null, seq: 0, phase: "loading", stale: false, entries: [], live: null, streaming: noStreaming, steps: {}, queued: [], placed: {}, sends: [], error: null, window: noWindow, sideReplies: noSideReplies, sideRepliesDone: noSideRepliesDone }
 
 /** What this client does to a chat, folded by the same reducer as the server's events. */
 export type LocalEvent =
@@ -152,7 +165,19 @@ function settleSends(state: ChatState, freshEntries?: readonly EntryRecord[] | u
       }
     }
   }
+  const midRunOps = new Set<string>()
+  for (let at = state.entries.length - 1, left = RECENT_SCAN_LIMIT; at >= 0 && left > 0; at--, left--) {
+    const operationId = midRunEntryData(state.entries[at]!)?.operationId
+    if (operationId !== undefined) midRunOps.add(operationId)
+  }
+  if (freshEntries && freshEntries.length > 0) {
+    for (let at = freshEntries.length - 1, left = RECENT_SCAN_LIMIT; at >= 0 && left > 0; at--, left--) {
+      const operationId = midRunEntryData(freshEntries[at]!)?.operationId
+      if (operationId !== undefined) midRunOps.add(operationId)
+    }
+  }
   const sends = state.sends.filter((send) => {
+    if (midRunOps.has(send.operationId)) return false
     const entry = state.placed[send.operationId]
     if (entry !== undefined && ids.has(entry)) return false
     const normalized = normalizeSendText(send.text)
@@ -166,6 +191,24 @@ function settleSends(state: ChatState, freshEntries?: readonly EntryRecord[] | u
     return true
   })
   return sends.length === state.sends.length ? state : { ...state, sends }
+}
+
+/** Drops side replies whose `kiko.midrun` entry has landed in the recent transcript. */
+function settleSideReplies(state: ChatState): ChatState {
+  if (Object.keys(state.sideReplies).length === 0) return state
+  const landed: string[] = []
+  for (let at = state.entries.length - 1, left = RECENT_SCAN_LIMIT; at >= 0 && left > 0; at--, left--) {
+    const operationId = midRunEntryData(state.entries[at]!)?.operationId
+    if (operationId !== undefined && Object.prototype.hasOwnProperty.call(state.sideReplies, operationId)) landed.push(operationId)
+  }
+  if (landed.length === 0) return state
+  const sideReplies = { ...state.sideReplies }
+  const sideRepliesDone = { ...state.sideRepliesDone }
+  for (const operationId of landed) {
+    delete sideReplies[operationId]
+    delete sideRepliesDone[operationId]
+  }
+  return { ...state, sideReplies, sideRepliesDone }
 }
 
 function incomingAssistantInfo(entries: readonly EntryRecord[] | undefined): { readonly hasAssistant: boolean; readonly maxTs: number | undefined } {
@@ -251,7 +294,7 @@ export function applyServerEvent(state: ChatState, event: ChatEvent): ChatState 
         placed: { ...state.placed, ...Object.fromEntries(event.placed.map((send) => [send.operationId, send.entryId])) },
         error: live?.run !== undefined ? null : failureOf(live),
       }
-      return settleStreaming(settleSends(next, event.entries))
+      return settleSideReplies(settleStreaming(settleSends(next, event.entries)))
     }
     case "update": {
       if (event.seq <= state.seq) return state
@@ -266,9 +309,31 @@ export function applyServerEvent(state: ChatState, event: ChatEvent): ChatState 
       const failure = event.live === undefined ? undefined : failureOf(live)
       const error = event.error !== undefined ? event.error : failure ? failure : live?.run !== undefined ? null : state.error
       const next: ChatState = { ...state, seq: event.seq, phase: "ready", entries, live, steps, placed, queued: event.queued ?? state.queued, error }
-      return settleStreaming(settleSends(next, event.entries), { clearUnsaved: startedNewRun, incomingEntries: event.entries })
+      return settleSideReplies(settleStreaming(settleSends(next, event.entries), { clearUnsaved: startedNewRun, incomingEntries: event.entries }))
     }
     case "streaming": {
+      if (event.midrun !== undefined && !state.stale) {
+        let sideReplies: Record<string, string> | undefined
+        let sideRepliesDone: Record<string, true> | undefined
+        const edited = (): Record<string, string> => (sideReplies ??= { ...state.sideReplies })
+        const editedDone = (): Record<string, true> => (sideRepliesDone ??= { ...state.sideRepliesDone })
+        const done = new Set(event.midrunDone ?? [])
+        for (const [operationId, text] of Object.entries(event.midrun)) {
+          if (text === null) {
+            if (Object.prototype.hasOwnProperty.call(state.sideReplies, operationId)) delete edited()[operationId]
+            if (Object.prototype.hasOwnProperty.call(state.sideRepliesDone, operationId)) delete editedDone()[operationId]
+          } else {
+            if (state.sideReplies[operationId] !== text) edited()[operationId] = text
+            if (done.has(operationId) && state.sideRepliesDone[operationId] !== true) editedDone()[operationId] = true
+          }
+        }
+        const merged: ChatState =
+          sideReplies === undefined && sideRepliesDone === undefined
+            ? state
+            : { ...state, ...(sideReplies ? { sideReplies } : {}), ...(sideRepliesDone ? { sideRepliesDone } : {}) }
+        if (event.message === undefined && event.append === undefined && event.outputs === undefined) return merged
+        state = merged
+      }
       if (state.stale) return state
       const { streaming } = state
       if (event.seq < state.seq) {
@@ -349,9 +414,13 @@ export const olderCursor = (state: ChatState): string | null => (state.window.ha
 /** What this client did, folded into the same projection: a send waits for its entry, a refusal leaves with its reason. */
 export function applyLocalEvent(state: ChatState, event: LocalEvent): ChatState {
   switch (event.type) {
-    case "send":
+    case "send": {
       if (state.sends.some((send) => send.operationId === event.operationId) || state.placed[event.operationId] !== undefined) return state
-      return { ...state, phase: state.phase === "loading" && state.entries.length === 0 ? "ready" : state.phase, error: null, sends: [...state.sends, { operationId: event.operationId, text: event.text, at: event.at, acked: false }] }
+      // A run is live, or an earlier send is still on its way (an edge turn streams before its run is logged).
+      const midRun = state.live?.run !== undefined || state.sends.length > 0
+      const send: LocalSend = { operationId: event.operationId, text: event.text, at: event.at, acked: false, ...(midRun ? { midRun } : {}) }
+      return { ...state, phase: state.phase === "loading" && state.entries.length === 0 ? "ready" : state.phase, error: null, sends: [...state.sends, send] }
+    }
     case "acked": {
       const sends = state.sends.map((send) => (send.operationId === event.operationId && !send.acked ? { ...send, acked: true } : send))
       const placed = event.entryId === undefined || state.placed[event.operationId] === event.entryId ? state.placed : { ...state.placed, [event.operationId]: event.entryId }
@@ -390,15 +459,33 @@ export const isWorking = (state: ChatState | undefined, online: boolean): boolea
 export interface PendingSend {
   readonly id: string
   readonly text: string
-  readonly status: "sending" | "queued"
+  /** `placed`: the server is answering it beside the running work (a side reply exists for it). */
+  readonly status: "sending" | "queued" | "placed"
+  /** The side reply written so far, while the run keeps working. */
+  readonly sideReply?: string
+  /** Sent while the chat was working (see `LocalSend.midRun`). */
+  readonly midRun?: boolean
+  /** The side reply is whole: draw it finished. */
+  readonly sideReplyDone?: boolean
 }
 
 /** The bubbles a chat draws below its transcript: sends the server holds queued, then this client's sends on their way. */
 export function pendingSends(state: ChatState): readonly PendingSend[] {
   const queued = new Set(state.queued.map((send) => send.operationId))
   return [
-    ...state.queued.map((send): PendingSend => ({ id: send.operationId, text: send.text, status: "queued" })),
-    ...state.sends.filter((send) => !queued.has(send.operationId)).map((send): PendingSend => ({ id: send.operationId, text: send.text, status: "sending" })),
+    ...state.queued
+      .filter((send) => !isMidRunHandoffOperationId(send.operationId))
+      .map((send): PendingSend => ({ id: send.operationId, text: send.text, status: "queued" })),
+    ...state.sends
+      .filter((send) => !queued.has(send.operationId))
+      .map((send): PendingSend => {
+        const sideReply = state.sideReplies[send.operationId]
+        const midRun = send.midRun === true ? { midRun: true } : {}
+        const whole = state.sideRepliesDone[send.operationId] === true ? { sideReplyDone: true } : {}
+        return sideReply !== undefined
+          ? { id: send.operationId, text: send.text, status: "placed", sideReply, ...midRun, ...whole }
+          : { id: send.operationId, text: send.text, status: "sending", ...midRun }
+      }),
   ]
 }
 

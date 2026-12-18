@@ -3,6 +3,7 @@ import { BACKGROUND_CONTEXT, awaitWithContext, withAbortSignal } from "@earendil
 import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
 import { AssistantEntry, UserEntry, type Conversation, type ConversationId, type EntryRecord, type Extension, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { MAIN_THREAD_ID } from "@kiko/protocol";
+import { midRunSliceDraft, type MidRunSliceFields } from "./midrun/edgeSlice.js";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -35,8 +36,8 @@ export interface TurnSliceToolResult {
   readonly error?: string;
 }
 
-export interface TurnSliceEntry {
-  readonly role: "user" | "assistant" | "tool";
+export interface TurnSliceEntry extends MidRunSliceFields {
+  readonly role: "user" | "assistant" | "tool" | "midrun";
   readonly content: string;
   readonly reasoning?: string;
   readonly toolCallId?: string;
@@ -44,6 +45,8 @@ export interface TurnSliceEntry {
   readonly toolCalls?: readonly AccumulatedToolCall[];
   readonly finishReason?: string | null;
   readonly usage?: LlmTokenUsage | null;
+  /** When the edge loop produced it; the commit's time when absent. A slice spans hops, so one time would flatten it. */
+  readonly at?: number;
 }
 
 export interface TurnSliceCommit {
@@ -157,6 +160,8 @@ function buildEdgeSliceDraft(entry: TurnSliceEntry, at: number): EdgeSliceDraft 
       }],
     };
   }
+  const midrun = midRunSliceDraft(entry, at);
+  if (midrun) return midrun;
   if (entry.role === "user") {
     return { kind: UserEntry.kind, model: [{ role: "user", content: entry.content, timestamp: at }] };
   }
@@ -189,7 +194,7 @@ export async function commitEdgeSliceEntries(input: CommitEdgeSliceEntriesInput)
         : entry,
     ),
   );
-  const drafts = entries.map((entry) => buildEdgeSliceDraft(entry, at));
+  const drafts = entries.map((entry) => buildEdgeSliceDraft(entry, entry.at ?? at));
   if (turnPack !== undefined) {
     const result = turnPack({ conversationId: conv.id, entries: drafts, dedupeKey });
     const lastId = result.lastId;
@@ -206,7 +211,7 @@ export async function commitEdgeSliceEntries(input: CommitEdgeSliceEntriesInput)
       const entry = entries[index]!;
       const draft = drafts[index]! as never;
       if (entry.role === "assistant") await tx.appendEntry(AssistantEntry, conv.id, draft);
-      else if (entry.role === "user") await tx.appendEntry(UserEntry, conv.id, draft);
+      else if (entry.role === "user" && entry.steerOf === undefined) await tx.appendEntry(UserEntry, conv.id, draft);
       else await tx.appendEntry(conv.id, draft);
     }
     return entries.length;
