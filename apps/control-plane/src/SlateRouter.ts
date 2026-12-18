@@ -5,8 +5,10 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type { ControlPlaneEnv } from "./env.js";
+import { isForwardableOrigin } from "./Gateway.js";
+import { fetchBackend } from "./ServerRelay.js";
 
-const FORWARDABLE_ORIGIN = /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/;
 const REGISTRY_CACHE_TTL_MS = 15_000;
 const REGISTRY_CACHE_MAX_ENTRIES = 256;
 const TICKET_TTL_SECONDS = 60;
@@ -44,6 +46,7 @@ export interface SlateRouterEnv {
   readonly SLATE_APPS_DOMAIN?: string;
   readonly SLATE_SUBDOMAIN_PREFIX?: string;
   readonly CONTROL_PLANE_MASTER_KEY?: string;
+  readonly SERVER_RELAY: ControlPlaneEnv["SERVER_RELAY"];
 }
 
 const RegistryRow = Schema.Struct({
@@ -312,7 +315,7 @@ export const registerApp = Effect.fn("SlateRouter.registerApp")(function* (
   const clerkUserId = input.clerkUserId.trim();
   const ownerKey = input.ownerKey.trim();
   if (!slug || !clerkUserId || !ownerKey) return null;
-  if (!FORWARDABLE_ORIGIN.test(input.backendOrigin)) return null;
+  if (!isForwardableOrigin(input.backendOrigin)) return null;
   if (!Schema.is(SlateVisibility)(input.visibility)) return null;
   yield* ensureRegistryTable(db);
   const now = yield* Clock.currentTimeMillis;
@@ -363,6 +366,35 @@ export const unregisterApp = Effect.fn("SlateRouter.unregisterApp")(function* (
   return (result.meta?.changes ?? 0) > 0;
 });
 
+/** Points every app the user published at the backend they have now, after a server is linked again. */
+export const repointOwner = Effect.fn("SlateRouter.repointOwner")(function* (
+  db: D1Database,
+  clerkUserId: string,
+  ownerKey: string,
+  backendOrigin: string,
+) {
+  const user = clerkUserId.trim();
+  const key = ownerKey.trim();
+  const origin = backendOrigin.trim();
+  if (!user || !key || !isForwardableOrigin(origin)) return 0;
+  yield* ensureRegistryTable(db);
+  const now = yield* Clock.currentTimeMillis;
+  const rows = yield* Effect.promise(() =>
+    db
+      .prepare(
+        `UPDATE slate_apps_registry
+         SET owner_key = ?1, backend_origin = ?2, updated_at = ?3
+         WHERE clerk_user_id = ?4
+         RETURNING slug`,
+      )
+      .bind(key, origin, now, user)
+      .all<{ slug: string }>(),
+  );
+  const repointed = rows.results ?? [];
+  for (const row of repointed) invalidateEntry(db, row.slug);
+  return repointed.length;
+});
+
 const readRegistryEntry = Effect.fnUntraced(function* (db: D1Database, slug: string) {
   const now = yield* Clock.currentTimeMillis;
   const cached = readCachedEntry(db, slug, now);
@@ -381,7 +413,7 @@ const readRegistryEntry = Effect.fnUntraced(function* (db: D1Database, slug: str
   const decoded = decodeRegistryRow(raw);
   if (Option.isNone(decoded)) return null;
   const row = decoded.value;
-  if (!FORWARDABLE_ORIGIN.test(row.backend_origin)) return null;
+  if (!isForwardableOrigin(row.backend_origin)) return null;
   const entry: SlateRegistryEntry = {
     slug: row.slug,
     clerkUserId: row.clerk_user_id,
@@ -570,12 +602,10 @@ export const routeSubdomainRequest = Effect.fn("SlateRouter.routeSubdomainReques
   headers.set("x-kiko-slate-origin", slateSubdomainOrigin(env, url, slug));
   headers.set("x-kiko-slate-viewer", viewer);
   const body = isReadMethod(request.method) ? null : request.body;
-  const target = `${entry.backendOrigin}/s/${slug}${url.pathname}${url.search}`;
   const fetched = yield* Effect.tryPromise({
     try: () =>
       // The subdomain router must stream bodies and upgrades through to the owner's backend untouched.
-      // @effect-diagnostics-next-line globalFetchInEffect:off
-      fetch(target, { method: request.method, headers, body, redirect: "manual" }),
+      fetchBackend(env, entry.backendOrigin, `/s/${slug}${url.pathname}${url.search}`, { method: request.method, headers, body, redirect: "manual" }),
     catch: (cause) => new SlateUpstreamUnreachable({ cause }),
   }).pipe(Effect.result);
   if (fetched._tag === "Failure") {

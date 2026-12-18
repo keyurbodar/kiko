@@ -15,7 +15,7 @@ import {
   Tick02Icon,
   Wrench01Icon,
 } from "@hugeicons/core-free-icons"
-import { createElement, useMemo, useState, type ComponentType } from "react"
+import { createElement, useEffect, useMemo, useState, type ComponentType } from "react"
 import type { TockSlotEntryDescriptor } from "@tock/package-sdk/client"
 import { PackageErrorBoundary } from "~/packages/PackageErrorBoundary"
 import {
@@ -58,7 +58,16 @@ import {
 } from "./provider-oauth"
 import { useWorkspaceStore, type SettingsSectionId } from "~/state/workspace-store"
 import { reconnectNow } from "~/backend/calls"
+import { refreshBackend } from "~/backend/actions"
+import { getHostInfo } from "~/backend/host-api"
+import { linkedUpdateMessage, runLinkedUpdate } from "~/backend/linked-update"
+import type { StoredBackend } from "~/backend/BackendConfig"
+import { ThisComputerSettings } from "./ThisComputerSettings"
 import { reloadPage } from "~/lib/reload"
+import { forgetRememberedScreen } from "~/lib/l0"
+import { signOutOfServer } from "~/backend/server-session"
+import { backendAddress, backendName, isLinkedServer } from "~/backend/backend-display"
+import { useTunnelSnapshot } from "~/backend/tunnel/manager"
 
 interface NavItem {
   readonly id: SettingsSectionId
@@ -135,6 +144,12 @@ export function SettingsDialog() {
   const memoryDisabled = useIsBuiltinDisabled("@tock/memory")
   const subagentsDisabled = useIsBuiltinDisabled("@tock/subagents")
   const [selectedPackageSectionKey, setSelectedPackageSectionKey] = useState<string | null>(null)
+  // A warm boot defers Clerk, and the backend (with its latest version) refreshes only once Clerk says who is signed
+  // in. This section shows the version and the update button, so ask the control plane now; that loads Clerk if needed.
+  // oxlint-disable-next-line kiko-web/no-unreasoned-state-sync -- revalidates the control plane's backend record (latest version, update available) whenever Account and backend is shown, from every way Settings opens
+  useEffect(() => {
+    if (open && section === "account") void refreshBackend()
+  }, [open, section])
 
   const {
     enabled: authEnabled,
@@ -170,6 +185,36 @@ export function SettingsDialog() {
   const [upgrading, setUpgrading] = useState(false)
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [needsCfReconnect, setNeedsCfReconnect] = useState(false)
+  const [updateStage, setUpdateStage] = useState<string | null>(null)
+
+  const tunnel = useTunnelSnapshot()
+  const tunnelOpen = tunnel.status === "open"
+  const linkedBackendOrigin = backend !== null && isLinkedServer(backend) ? backend.backendOrigin : null
+  const [linkedSelfUpdate, setLinkedSelfUpdate] = useState<
+    { readonly origin: string; readonly selfUpdate: boolean } | null
+  >(null)
+  const linkedSelfUpdateOfAccount =
+    linkedSelfUpdate !== null && linkedSelfUpdate.origin === linkedBackendOrigin ? linkedSelfUpdate.selfUpdate : null
+  const linkedUpdateBlocked =
+    backend !== null && isLinkedServer(backend) && linkedSelfUpdateOfAccount === false
+
+  // oxlint-disable-next-line kiko-web/no-unreasoned-state-sync -- asks a linked server once whether its runner can update itself each time Account and backend opens with the tunnel open
+  useEffect(() => {
+    if (!open || section !== "account" || linkedBackendOrigin === null || !tunnelOpen) return
+    let cancelled = false
+    setLinkedSelfUpdate(null)
+    void getHostInfo().then(
+      (info) => {
+        if (!cancelled) setLinkedSelfUpdate({ origin: linkedBackendOrigin, selfUpdate: info.selfUpdate })
+      },
+      () => {
+        // Keep the Update button while the answer is unknown.
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [open, section, linkedBackendOrigin, tunnelOpen])
 
   const settingsQuery = useSettingsQuery()
   const updateSettings = useSettingsUpdateMutation()
@@ -451,17 +496,43 @@ export function SettingsDialog() {
     }
   }
 
+  /** Ends this browser's session on a self-hosted server, and drops what it remembered from it, cached screens included. */
+  const handleSignOutOfServer = async () => {
+    clearQueries()
+    forgetRememberedScreen()
+    setSettingsOpen(false)
+    await signOutOfServer()
+    reloadPage("signed-out")
+  }
+
   const handleSignOut = async () => {
     clearQueries()
     setSettingsOpen(false)
     await signOut()
   }
 
+  /** A linked server updates itself through its runner; one started any other way updates the way it was installed. */
+  const handleLinkedUpgrade = async (linked: StoredBackend) => {
+    const result = await runLinkedUpdate({ latestVersion: linked.latestVersion, onStage: setUpdateStage })
+    if (result.kind !== "updated") {
+      setUpgradeError(linkedUpdateMessage(result))
+      return
+    }
+    await refreshBackend()
+    reconnectNow()
+    toast.success(`Updated to ${result.version}`)
+  }
+
   const handleUpgradeBackend = async () => {
     setUpgradeError(null)
     setNeedsCfReconnect(false)
     setUpgrading(true)
+    const linked = backend !== null && isLinkedServer(backend)
     try {
+      if (linked) {
+        await handleLinkedUpgrade(backend)
+        return
+      }
       const token = await getToken()
       if (!token) throw new Error("Sign in to update your backend.")
       await deployCloudflareBackend(token, {
@@ -472,7 +543,7 @@ export function SettingsDialog() {
       reconnectNow()
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes("cf_reconnect_required")) {
+      if (!linked && msg.includes("cf_reconnect_required")) {
         setNeedsCfReconnect(true)
         setUpgradeError("Cloudflare sign-in expired. Reconnect to push the update.")
       } else {
@@ -480,6 +551,7 @@ export function SettingsDialog() {
       }
     } finally {
       setUpgrading(false)
+      setUpdateStage(null)
     }
   }
 
@@ -1393,8 +1465,11 @@ export function SettingsDialog() {
                     Your backend
                   </h3>
                   <p className="mt-0 mb-4 text-footnote text-secondary">
-                    Yuki runs on a private Cloudflare Worker and SQLite Durable Object inside your
-                    own account.
+                    {!authEnabled
+                      ? "Yuki runs on this Kiko server, which keeps all of its data on its own disk."
+                      : backend?.kind === "self_hosted"
+                        ? "Yuki runs on a Kiko server you host yourself, reached through app.kiko.works."
+                        : "Yuki runs on a private Cloudflare Worker and SQLite Durable Object inside your own account."}
                   </p>
 
                   <div className="mb-4 flex items-center justify-between gap-4 rounded-[var(--yk-radius-modal)] bg-control p-4">
@@ -1404,29 +1479,37 @@ export function SettingsDialog() {
                           Checking backend…
                         </span>
                         <span className="text-caption text-muted">
-                          Syncing your Cloudflare deployment details.
+                          Getting your backend details.
                         </span>
                       </div>
                     ) : backend ? (
                       <div className="flex min-w-0 flex-col gap-1">
                         <span className="flex items-center gap-2 text-body font-medium text-primary">
                           <span className="size-2 shrink-0 rounded-full bg-[var(--yk-green)]" />
-                          <span className="truncate">{backend.workerName || "kiko"}</span>
+                          <span className="truncate">
+                            {backendName(backend)}
+                          </span>
                         </span>
                         <span className="truncate font-mono text-caption text-secondary">
-                          {backend.backendOrigin}
+                          {backendAddress(backend)}
                         </span>
                         <span className="text-caption text-muted">
                           Version {backend.deployedVersion ?? "unknown"}
-                          {backend.updateAvailable && backend.latestVersion
-                            ? ` — ${backend.latestVersion} available`
-                            : " — up to date"}
+                          {backend.kind === "self_hosted"
+                            ? isLinkedServer(backend)
+                              ? backend.updateAvailable && backend.latestVersion
+                                ? ` — ${backend.latestVersion} available`
+                                : " — up to date"
+                              : " — you update it on your server"
+                            : backend.updateAvailable && backend.latestVersion
+                              ? ` — ${backend.latestVersion} available`
+                              : " — up to date"}
                         </span>
                       </div>
                     ) : (
                       <div className="flex flex-col gap-1">
                         <span className="text-body font-medium text-primary">
-                          {authEnabled ? "No backend connected" : "Local backend"}
+                          {authEnabled ? "No backend connected" : "This server"}
                         </span>
                         <span className="font-mono text-caption text-secondary">
                           {authEnabled ? "Complete onboarding to deploy your Worker." : window.location.origin}
@@ -1435,18 +1518,24 @@ export function SettingsDialog() {
                     )}
 
                     {authEnabled && backend && backend.updateAvailable && (
-                      <button
-                        type="button"
-                        disabled={upgrading}
-                        onClick={() => void handleUpgradeBackend()}
-                        className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--yk-radius-pill)] border-0 px-3.5 text-footnote font-medium text-white [background:var(--yk-btn-primary)] hover:[background:var(--yk-btn-primary-hover)] disabled:opacity-45"
-                      >
-                        {upgrading
-                          ? "Updating…"
-                          : backend.latestVersion
-                            ? `Update to ${backend.latestVersion}`
-                            : "Update backend"}
-                      </button>
+                      linkedUpdateBlocked ? (
+                        <p className="m-0 max-w-[260px] shrink-0 text-caption text-secondary">
+                          {linkedUpdateMessage({ kind: "manual" })}
+                        </p>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={upgrading}
+                          onClick={() => void handleUpgradeBackend()}
+                          className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--yk-radius-pill)] border-0 px-3.5 text-footnote font-medium text-white [background:var(--yk-btn-primary)] hover:[background:var(--yk-btn-primary-hover)] disabled:opacity-45"
+                        >
+                          {upgrading
+                            ? (updateStage ?? "Updating…")
+                            : backend.latestVersion
+                              ? `Update to ${backend.latestVersion}`
+                              : "Update backend"}
+                        </button>
+                      )
                     )}
                   </div>
 
@@ -1468,6 +1557,16 @@ export function SettingsDialog() {
                     </div>
                   )}
 
+                  {!authEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSignOutOfServer()}
+                      className="inline-flex h-8 cursor-pointer items-center justify-center rounded-[var(--yk-radius-pill)] border-0 bg-control px-3 text-footnote font-medium text-secondary hover:bg-control-hover hover:text-primary"
+                    >
+                      Sign out of this server
+                    </button>
+                  )}
+
                   {authEnabled && backend && (
                     <button
                       type="button"
@@ -1478,6 +1577,8 @@ export function SettingsDialog() {
                       {disconnectingBackend ? "Disconnecting…" : "Disconnect backend"}
                     </button>
                   )}
+
+                  {backend && isLinkedServer(backend) && <ThisComputerSettings />}
                 </section>
               </div>
             </div>

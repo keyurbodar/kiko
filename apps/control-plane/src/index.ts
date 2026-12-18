@@ -1,4 +1,17 @@
-import { CURRENT_RELEASE, maxUploadBytes, isTimeZone, RumBatch, type ControlPlaneHealth } from "@kiko/protocol";
+import {
+  CONTROL_API,
+  CURRENT_RELEASE,
+  INSTALL_PS1_PATH,
+  INSTALL_SCRIPT_PATH,
+  maxUploadBytes,
+  isRelayOrigin,
+  isTimeZone,
+  RumBatch,
+  SelfHostedConnectBody,
+  SelfHostedPairBody,
+  SelfHostedPairingRequest,
+  type ControlPlaneHealth,
+} from "@kiko/protocol";
 import { readCapped } from "@kiko/protocol/capped-body";
 import { normalizeSlateSlug, SlateVisibility } from "@kiko/protocol/slate";
 import * as Clock from "effect/Clock";
@@ -14,11 +27,15 @@ import * as GatewaySession from "./GatewaySession.js";
 import type { JobAnswer } from "./ConnectJob.js";
 import { backendOriginFor, backendWorkerName, type ControlPlaneEnv } from "./env.js";
 import * as Reachability from "./Reachability.js";
+import * as SelfHosted from "./SelfHosted.js";
+import * as SelfHostedLink from "./SelfHostedLink.js";
+import { fetchBackend } from "./ServerRelay.js";
 import { controlRuntime } from "./runtime.js";
 import * as ServerBundle from "./ServerBundle.js";
 import * as SlateRouter from "./SlateRouter.js";
 
 export { ConnectJob } from "./ConnectJob.js";
+export { ServerRelay } from "./ServerRelay.js";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const MAX_RUM_BODY_BYTES = 16 * 1024;
@@ -101,6 +118,9 @@ const decodeSlateTicketBody = Schema.decodeEffect(Schema.fromJsonString(SlateTic
 const decodeProbeTokenBody = Schema.decodeEffect(Schema.fromJsonString(ProbeTokenBody));
 const decodeDeployBody = Schema.decodeEffect(Schema.fromJsonString(DeployBody));
 const decodeRumBatch = Schema.decodeEffect(Schema.fromJsonString(RumBatch));
+const decodeSelfHostedBody = Schema.decodeEffect(Schema.fromJsonString(SelfHostedConnectBody));
+const decodePairingRequest = Schema.decodeEffect(Schema.fromJsonString(SelfHostedPairingRequest));
+const decodePairBody = Schema.decodeEffect(Schema.fromJsonString(SelfHostedPairBody));
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder();
@@ -325,6 +345,59 @@ const deploy = Effect.fn("Deploy.upgrade")(function* (request: Request, env: Con
   return json({ ok: true, backend: { ...Backends.toConnected(record, env.KIKO_SERVER_VERSION), healthy } });
 });
 
+/**
+ * Connects a Kiko server the user runs themselves (a VPS, a home server behind a tunnel): probed from here the way the
+ * gateway will reach it, then stored and sealed into the gateway session exactly like a Cloudflare deploy.
+ */
+const connectSelfHosted = Effect.fn("SelfHosted.connect")(function* (
+  request: Request,
+  env: ControlPlaneEnv,
+  user: ClerkVerifier.ClerkUser,
+) {
+  const body = yield* readBody(request, decodeSelfHostedBody);
+  const masterKey = env.CONTROL_PLANE_MASTER_KEY;
+  if (!masterKey) return json({ ok: false, error: "not_configured" }, 503);
+  const accessKey = body.accessKey.trim();
+  const backends = yield* Backends.Backends;
+  const startedAt = yield* Clock.currentTimeMillis;
+  const probed = yield* (yield* SelfHosted.SelfHosted).probe(body.origin, accessKey).pipe(Effect.result);
+  const durationMs = (yield* Clock.currentTimeMillis) - startedAt;
+  if (probed._tag === "Failure") {
+    const { code, message } = probed.failure;
+    yield* backends.recordEvent(env.AUTH_DB, { clerkUserId: user.userId, action: "connect", ok: false, fault: "user", detail: `self_hosted ${code}`, durationMs });
+    return json({ ok: false, fault: "user", code, error: message }, 400);
+  }
+  const { origin, health } = probed.success;
+  const previous = yield* backends.get(env.AUTH_DB, masterKey, user.userId, { includeRefreshToken: false });
+  const record: Backends.BackendRecord = {
+    clerkUserId: user.userId,
+    backendOrigin: origin,
+    accessKey,
+    cfAccountId: null,
+    cfSubdomain: null,
+    workerName: null,
+    cfRefreshToken: null,
+    r2Enabled: health.capabilities.r2,
+    maxFileBytes: health.capabilities.maxFileBytes,
+    deployedVersion: health.version,
+    updatedAt: yield* Clock.currentTimeMillis,
+  };
+  yield* backends.put(env.AUTH_DB, masterKey, record);
+  Gateway.invalidateSessionCache(user.userId);
+  yield* SelfHostedLink.unlinkRelay(env, previous?.backendOrigin);
+  yield* backends.recordEvent(env.AUTH_DB, {
+    clerkUserId: user.userId,
+    action: "connect",
+    ok: true,
+    detail: `self_hosted ${origin} v${health.version} r2=${health.capabilities.r2}`,
+    durationMs,
+  });
+  return withCookies(
+    json({ ok: true, backend: Backends.toConnected(record, env.KIKO_SERVER_VERSION) }),
+    yield* GatewaySession.issuePair(record, masterKey),
+  );
+});
+
 const SLATE_OPEN_ROUTE = /^\/api\/control\/slate\/open\/([^/]+)\/?$/;
 
 const safeRelativeNext = (raw: string | null): string => {
@@ -354,28 +427,38 @@ const openSlateSubdomain = Effect.fn("ControlPlane.openSlateSubdomain")(function
   const owner = session.value;
   const existing = yield* SlateRouter.getRegisteredApp(env.AUTH_DB, slug);
   let visibility: SlateVisibility = existing?.visibility ?? "private";
+  const relayLinked = isRelayOrigin(owner.origin);
   if (!existing || existing.clerkUserId !== owner.sub) {
-    // Check if the signed-in owner actually owns this app on their backend and sync D1 on demand.
-    const lookup = yield* Effect.tryPromise({
-      try: () =>
-        // @effect-diagnostics-next-line globalFetchInEffect:off
-        fetch(`${owner.origin}/api/slate/apps/${encodeURIComponent(slug)}`, {
-          headers: { authorization: `Bearer ${owner.key}` },
-        }),
-      catch: () => null,
-    }).pipe(Effect.result);
-    if (lookup._tag !== "Success" || !lookup.success.ok) {
+    // A linked server only accepts the tunnel, health and its own Slate pages, so app metadata cannot be read from
+    // it: an app nobody registered yet is registered as private for its owner, but one registered to someone else is
+    // never taken over without the backend proving it owns it. Otherwise check the backend and sync D1.
+    if (relayLinked && existing) {
       return new Response("App not found.", {
         status: 404,
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS },
       });
     }
-    const payload = yield* Effect.tryPromise({
-      try: () => lookup.success.json() as Promise<{ app?: { visibility?: unknown } }>,
-      catch: () => null,
-    }).pipe(Effect.result);
-    const vis = payload._tag === "Success" ? payload.success?.app?.visibility : undefined;
-    visibility = vis === "public" ? "public" : "private";
+    if (!relayLinked) {
+      const lookup = yield* Effect.tryPromise({
+        try: () =>
+          fetchBackend(env, owner.origin, `/api/slate/apps/${encodeURIComponent(slug)}`, {
+            headers: { authorization: `Bearer ${owner.key}` },
+          }),
+        catch: () => null,
+      }).pipe(Effect.result);
+      if (lookup._tag !== "Success" || !lookup.success.ok) {
+        return new Response("App not found.", {
+          status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS },
+        });
+      }
+      const payload = yield* Effect.tryPromise({
+        try: () => lookup.success.json() as Promise<{ app?: { visibility?: unknown } }>,
+        catch: () => null,
+      }).pipe(Effect.result);
+      const vis = payload._tag === "Success" ? payload.success?.app?.visibility : undefined;
+      visibility = vis === "public" ? "public" : "private";
+    }
     const synced = yield* SlateRouter.registerApp(env.AUTH_DB, {
       slug,
       clerkUserId: owner.sub,
@@ -443,6 +526,12 @@ const route = Effect.fn("ControlPlane.fetch")(function* (
   if (url.pathname.startsWith("/_bundles/")) {
     return json({ ok: false, error: "not_found" }, 404);
   }
+  if (url.pathname === INSTALL_SCRIPT_PATH && (request.method === "GET" || request.method === "HEAD")) {
+    return yield* SelfHostedLink.installScript(env, url.origin);
+  }
+  if (url.pathname === INSTALL_PS1_PATH && (request.method === "GET" || request.method === "HEAD")) {
+    return yield* SelfHostedLink.installPs1(env, url.origin);
+  }
   if (!url.pathname.startsWith("/api/control/")) {
     const asset = yield* Effect.promise(() => env.ASSETS.fetch(request));
     const response = new Response(asset.body, asset);
@@ -506,6 +595,24 @@ const route = Effect.fn("ControlPlane.fetch")(function* (
   if (url.pathname === "/api/control/signout" && request.method === "POST") {
     Gateway.invalidateRequestSession(request.headers);
     return withCookies(json({ ok: true }), GatewaySession.clearedPair);
+  }
+
+  // The setup command on the user's machine and the server it installed: authenticated by the one-time code, and by the
+  // server's access key, never by a Clerk session.
+  if (url.pathname === CONTROL_API.selfHostedPair() && request.method === "POST") {
+    const body = yield* readBody(request, decodePairBody);
+    const outcome = yield* SelfHostedLink.pair(env, body);
+    return outcome.ok
+      ? json(outcome)
+      : json(
+          outcome.message === undefined
+            ? { ok: false, error: outcome.error }
+            : { ok: false, error: outcome.error, message: outcome.message },
+          outcome.status,
+        );
+  }
+  if (url.pathname === CONTROL_API.relay() && request.method === "GET") {
+    return yield* SelfHostedLink.acceptAgent(request, env);
   }
 
   const verifier = yield* ClerkVerifier.ClerkVerifier;
@@ -573,7 +680,10 @@ const route = Effect.fn("ControlPlane.fetch")(function* (
   }
 
   if (url.pathname === "/api/control/backend" && request.method === "GET") {
-    const record = yield* backends.get(env.AUTH_DB, env.CONTROL_PLANE_MASTER_KEY, user.userId, { includeRefreshToken: false });
+    const record = yield* backends.get(env.AUTH_DB, env.CONTROL_PLANE_MASTER_KEY, user.userId, {
+      includeRefreshToken: false,
+      fresh: url.searchParams.get("fresh") === "1",
+    });
     if (!record || !env.CONTROL_PLANE_MASTER_KEY) {
       return withCookies(json({ ok: true, connected: false, latestVersion: env.KIKO_SERVER_VERSION }), GatewaySession.clearedPair);
     }
@@ -583,9 +693,33 @@ const route = Effect.fn("ControlPlane.fetch")(function* (
     );
   }
   if (url.pathname === "/api/control/backend" && request.method === "DELETE") {
-    yield* backends.remove(env.AUTH_DB, user.userId);
+    const removedOrigin = yield* backends.remove(env.AUTH_DB, user.userId);
     Gateway.invalidateSessionCache(user.userId);
+    yield* SelfHostedLink.unlinkRelay(env, removedOrigin);
     return withCookies(json({ ok: true }), GatewaySession.clearedPair);
+  }
+
+  if (url.pathname === CONTROL_API.selfHosted() && request.method === "POST") {
+    return yield* connectSelfHosted(request, env, user);
+  }
+
+  if (url.pathname === CONTROL_API.selfHostedPairing() && request.method === "POST") {
+    if (!env.CONTROL_PLANE_MASTER_KEY) return json({ ok: false, error: "not_configured" }, 503);
+    const body = yield* readBody(request, decodePairingRequest);
+    const outcome = yield* SelfHostedLink.createPairing(env, user.userId, body);
+    if (!outcome.ok) {
+      return json(
+        outcome.message === undefined
+          ? { ok: false, error: outcome.error }
+          : { ok: false, error: outcome.error, message: outcome.message },
+        outcome.status,
+      );
+    }
+    return json({ ok: true, pairingId: outcome.pairingId, expiresAt: outcome.expiresAt });
+  }
+  if (url.pathname === CONTROL_API.selfHostedPairing() && request.method === "GET") {
+    const status = yield* SelfHostedLink.pairingStatus(env, user.userId, url.searchParams.get("id") ?? "");
+    return status === null ? json({ ok: false, error: "pairing_not_found" }, 404) : json({ ok: true, ...status });
   }
 
   if (url.pathname === "/api/control/cloudflare/connect" && request.method === "POST") {
